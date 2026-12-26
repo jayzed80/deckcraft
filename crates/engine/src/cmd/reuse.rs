@@ -432,6 +432,31 @@ fn keep_inherited_links(ctx: &resolve::Ctx, shapes: &mut [Shape], map: &HashMap<
     }
 }
 
+/// Write the links that `t`'s own text has from its list style, and that stay after relinking, on
+/// its runs and end marks: the list style of a placeholder is shared, and gives them up.
+fn keep_own_links(t: &mut TextBody, map: &HashMap<SlideId, SlideId>) {
+    for p in &mut t.paragraphs {
+        let Some(level) = t.list_style.level(p.level).map(|l| &l.run) else { continue };
+        let stays = |h: &Option<Hyperlink>, default: &Option<Hyperlink>| h.clone().filter(|h| default.is_none() && !leads_left_behind(h, map));
+        let (link, hover) = (stays(&level.link, &p.def_props.link), stays(&level.hover, &p.def_props.hover));
+        for props in p.runs.iter_mut().map(|r| &mut r.props).chain(std::iter::once(&mut p.end_props)) {
+            if props.link.is_none() && link.is_some() {
+                props.link.clone_from(&link);
+                // As in `relink_text_links`: a `defRPr` look beats the hyperlink's only from there.
+                if props.fill.is_none() {
+                    props.fill.clone_from(&p.def_props.fill);
+                }
+                if props.underline.is_none() {
+                    props.underline.clone_from(&p.def_props.underline);
+                }
+            }
+            if props.hover.is_none() {
+                props.hover.clone_from(&hover);
+            }
+        }
+    }
+}
+
 /// Take the links that stay after relinking off a shared list style. The others are left for
 /// relinking to remove and count.
 fn drop_kept_links(list: &mut ListStyle, map: &HashMap<SlideId, SlideId>) {
@@ -447,7 +472,8 @@ fn drop_kept_links(list: &mut ListStyle, map: &HashMap<SlideId, SlideId>) {
 /// A run can't be marked as having no link, so removing one would show a link from an imported
 /// layout or master placeholder, or from the master's text style, underneath. When the master
 /// (`doc.masters[index]`) has such a link and it or its slides lose a text link, the text that
-/// inherits from it takes the links into its own list style and the shared styles give them up.
+/// inherits from it takes the links into its own list style (the text of a layout or master
+/// placeholder, whose list style is shared too, onto its runs) and the shared styles give them up.
 /// Relinking each body then leaves only the removed ranges without a link. Call before relinking.
 fn localize_master_links(doc: &mut Presentation, index: usize, slides: &mut [Slide], map: &HashMap<SlideId, SlideId>) {
     let Some(original) = doc.masters.get(index).cloned() else { return };
@@ -484,6 +510,7 @@ fn localize_master_links(doc: &mut Presentation, index: usize, slides: &mut [Sli
         if sh.ph.is_some()
             && let Some(t) = &mut sh.text
         {
+            keep_own_links(t, map);
             drop_kept_links(&mut t.list_style, map);
         }
     }
@@ -1392,12 +1419,36 @@ mod tests {
                     master.title_style.set(0, level.clone());
                 }
             }
+            // The title placeholders of the master and the layout have text of their own.
+            let at = master.layouts.iter().position(|l| l.id == slide.layout).expect("layout");
+            for sh in master.shapes.iter_mut().chain(master.layouts[at].shapes.iter_mut()) {
+                if sh.ph.as_ref().is_some_and(|p| p.kind.is_title()) {
+                    let list_style = sh.text.take().map(|t| t.list_style).unwrap_or_default();
+                    sh.text = Some(TextBody { list_style, ..TextBody::from_text("hint") });
+                }
+            }
+            let hints = |doc: &Presentation| -> Vec<[bool; 2]> {
+                let master = doc.masters.last().expect("master");
+                let layout = &master.layouts[at];
+                let on = [(resolve::Ctx::for_master(doc, master), &master.shapes), (resolve::Ctx::for_layout(doc, master, layout), &layout.shapes)];
+                on.iter()
+                    .map(|(ctx, shapes)| {
+                        let sh = shapes.iter().find(|s| s.ph.as_ref().is_some_and(|p| p.kind.is_title())).expect("title");
+                        let p = sh.text.as_ref().and_then(|t| t.paragraphs.first()).expect("paragraph");
+                        let r = resolve::run(ctx, sh, p, &p.runs.first().expect("run").props);
+                        [r.link.is_some(), r.hover.is_some()]
+                    })
+                    .collect()
+            };
+            let had = hints(&src);
+            assert_eq!(had, [[from != "layout placeholder"; 2], [true; 2]], "{from}");
             let data = super::super::base64_encode(&deckcraft_format::save(&src).expect("save"));
 
             let mut s = Session::with_new();
             let out =
                 s.execute("slide.reuse", &json!({"data": data, "name": "src.deckcraft", "slides": [0], "keepFormatting": true})).expect("reuse");
             let doc = &s.doc().expect("doc").doc;
+            assert_eq!(hints(doc), had, "{from}: the placeholders' own text keeps its links");
             let copy = doc.slides.get(1).expect("reused slide");
             let ctx = resolve::Ctx::for_slide(doc, copy).expect("context");
             let linked = |sh: &Shape| -> Vec<[bool; 2]> {
