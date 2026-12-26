@@ -295,6 +295,20 @@ fn relink_shapes(shapes: &mut [deckcraft_model::Shape], map: &HashMap<SlideId, S
     }
 }
 
+/// Point the slide links of an imported master and its layouts at the copies. The master is shared
+/// by the slides that use it, so a link lost there counts once.
+fn relink_master(m: &mut Master, map: &HashMap<SlideId, SlideId>, lost: &mut usize) {
+    relink_shapes(&mut m.shapes, map, lost, 0);
+    for style in [&mut m.title_style, &mut m.body_style, &mut m.other_style] {
+        for lv in style.levels.iter_mut().flatten() {
+            *lost += relink_run(&mut lv.run, map).iter().flatten().count();
+        }
+    }
+    for l in &mut m.layouts {
+        relink_shapes(&mut l.shapes, map, lost, 0);
+    }
+}
+
 /// Fresh shape ids for `shapes`, and the old → new map.
 fn renumber(cmd: &str, doc: &mut Presentation, shapes: &mut [deckcraft_model::Shape]) -> Result<HashMap<ShapeId, ShapeId>> {
     let old = shape_ids(shapes);
@@ -444,6 +458,7 @@ fn reuse(s: &mut Session, p: &Value) -> Result<Value> {
         let mut media_map: HashMap<MediaId, MediaId> = HashMap::new();
         // Keep Source Formatting: bring each source master used, once, with fresh ids.
         let mut layout_map: HashMap<LayoutId, LayoutId> = HashMap::new();
+        let own_masters = doc.masters.len();
         if keep {
             let mut masters_done: Vec<MasterId> = vec![];
             for &i in &picked {
@@ -491,6 +506,9 @@ fn reuse(s: &mut Session, p: &Value) -> Result<Value> {
             relink_text(&mut sl.notes, &slide_map, &mut lost_links);
             new_ids.push(sl.id);
             doc.slides.insert((at + k).min(doc.slides.len()), Arc::new(sl));
+        }
+        for m in doc.masters.iter_mut().skip(own_masters) {
+            relink_master(Arc::make_mut(m), &slide_map, &mut lost_links);
         }
         sel.slide = (at + new_ids.len()).saturating_sub(1).min(doc.slides.len().saturating_sub(1));
         sel.slides = new_ids.clone();
@@ -1024,6 +1042,39 @@ mod tests {
         }
         assert_eq!(target, None, "the link to the slide left behind is removed");
         assert_eq!(out.get("lostLinks"), Some(&json!(1)), "and reported: {out}");
+    }
+
+    /// With Keep Source Formatting, links on the source master and its layouts follow the reused
+    /// slides too, and one to a slide left behind is removed and counted.
+    #[test]
+    fn imported_masters_link_to_the_copies() {
+        let mut src = defaults::new_presentation(None);
+        let template = src.slides.first().map(|s| s.as_ref().clone()).expect("slide");
+        let left_behind = SlideId(src.alloc_id().expect("id"));
+        src.slides.push(Arc::new(Slide { id: left_behind, ..template.clone() }));
+        let layout = template.layout;
+        let m = src.masters.iter_mut().map(Arc::make_mut).find(|m| m.layouts.iter().any(|l| l.id == layout)).expect("master");
+        m.shapes = vec![
+            Shape { id: ShapeId(9001), click: Some(link_to(template.id)), ..Default::default() },
+            Shape { id: ShapeId(9002), click: Some(link_to(left_behind)), ..Default::default() },
+        ];
+        let l = m.layouts.iter_mut().find(|l| l.id == layout).expect("layout");
+        l.shapes = vec![Shape { id: ShapeId(9003), hover: Some(link_to(left_behind)), ..Default::default() }];
+        let bytes = deckcraft_format::save(&src).expect("save");
+        let mut s = Session::with_new();
+        s.execute("slide.new", &json!({})).expect("new");
+        let own = s.doc().expect("doc").doc.masters.clone();
+        let params = json!({"data": super::super::base64_encode(&bytes), "name": "src.deckcraft", "slides": [0], "keepFormatting": true});
+        let out = s.execute("slide.reuse", &params).expect("reuse");
+        let new: Vec<SlideId> = serde_json::from_value(out["ids"].clone()).expect("ids");
+        let doc = &s.doc().expect("doc").doc;
+        let copy = new.first().and_then(|id| doc.slide(*id)).expect("copy");
+        let (m, l) = doc.master_for(copy).expect("imported master");
+        let clicks: Vec<_> = m.shapes.iter().map(|sh| sh.click.as_ref().map(|h| h.action.clone())).collect();
+        assert_eq!(clicks, [Some(Action::Slide { slide: copy.id }), None], "master links");
+        assert!(l.expect("layout").shapes.iter().all(|sh| sh.hover.is_none()), "the layout's link to a slide not reused is removed");
+        assert_eq!(out["lostLinks"], json!(2), "both removed links are reported: {out}");
+        assert_eq!(doc.masters[..own.len()], own[..], "the deck's own masters are unchanged");
     }
 
     /// A linked paragraph stores its link on each run and on the paragraph's end mark; reusing it
